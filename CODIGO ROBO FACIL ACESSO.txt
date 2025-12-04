@@ -1,0 +1,600 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ArduinoJson.h>
+
+/*
+  Robo Resgate - Versão ESP8266 (Simulação de câmera + controle)
+  Configuração do Motor Driver para PWM (Controle de Velocidade):
+  - ENA (Motor A) LIGADO AO PINO D8 (Velocidade)
+  - ENB (Motor B) LIGADO AO PINO D7 (Velocidade)
+*/
+
+// ======== Configuração de Conexão e Pinos ========
+const char* ssid = "RoboResgate";
+const char* password = "12345678";
+
+// Pinos de controle de direção (Input)
+#define IN1 D1
+#define IN2 D2
+#define IN3 D3
+#define IN4 D4
+
+// Pinos de habilitação (Enable) para PWM/Velocidade
+#define ENA_PIN D8 // Habilita/Velocidade Motor A
+#define ENB_PIN D7 // Habilita/Velocidade Motor B 
+
+// Pinos do Sensor Ultrassônico
+#define TRIG_PIN D5
+#define ECHO_PIN D6
+
+// Pinos da Câmera Simulada (apenas para referência/compatibilidade)
+#define CAM_D0 D8
+#define CAM_VSYNC D0
+#define CAM_PCLK A0
+
+// ======== Variáveis de Velocidade ========
+// O PWM no ESP8266 vai de 0 a 1023 (1023 é velocidade máxima)
+const int VELOCIDADE_MAXIMA = 1023;
+// VELOCIDADE QUE DEIXA O MOTOR "LENTO" (Ajuste este valor de 0 a 1023)
+const int VELOCIDADE_PADRAO = 600; 
+
+// ======== Estruturas e Variáveis Globais (Não Alteradas) ========
+
+// Waypoints
+struct Waypoint {
+  String id;
+  double targetLat;
+  double targetLng;
+  bool completed;
+};
+
+const int MAX_WAYPOINTS = 5;
+Waypoint waypoints[MAX_WAYPOINTS];
+int totalWaypoints = 0;
+int currentWaypointIndex = -1;
+
+// GPS state (Simulado)
+double currentLat = -23.5505;
+double currentLng = -46.6333;
+bool gpsFixed = true;
+
+// Ultrassônico
+float distancia = -1.0;
+bool obstaculoDetectado = false;
+const float DISTANCIA_SEGURANCA = 30.0;
+const int US_READ_INTERVAL = 100; // ms
+
+// Câmera (Simulada)
+bool cameraAtiva = false;
+String ultimaFoto = "";
+int contadorFotos = 0;
+const int CAM_W = 80;
+const int CAM_H = 60;
+uint8_t frameBuffer[CAM_W * CAM_H];
+unsigned long lastCameraUpdate = 0;
+const unsigned long CAMERA_UPDATE_INTERVAL = 250; // ms
+
+// Estado de Movimento e Evasão
+enum DriveState { IDLE, FORWARD, BACKWARD, LEFT, RIGHT, AVOIDING };
+DriveState driveState = IDLE;
+
+unsigned long avoidStart = 0;
+int avoidPhase = 0; // 0 = none, 1 = backing, 2 = turning, 3 = done
+
+ESP8266WebServer server(80);
+
+// ======= Helpers / Motion (Funções de Movimento) =======
+
+void pararMotores() {
+  // Desliga o controle de direção
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+  
+  // Desliga a habilitação (PWM em zero)
+  analogWrite(ENA_PIN, 0); 
+  analogWrite(ENB_PIN, 0); 
+  driveState = IDLE;
+}
+
+void moverFrente() {
+  if (obstaculoDetectado) { pararMotores(); return; }
+  
+  // Define a direção
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW); // Motor A: Frente
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW); // Motor B: Frente
+
+  // Define a velocidade (PWM)
+  analogWrite(ENA_PIN, VELOCIDADE_PADRAO); 
+  analogWrite(ENB_PIN, VELOCIDADE_PADRAO); 
+  driveState = FORWARD;
+}
+
+void moverTras() {
+  // Define a direção
+  digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH); // Motor A: Trás
+  digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH); // Motor B: Trás
+  
+  // Define a velocidade (PWM)
+  analogWrite(ENA_PIN, VELOCIDADE_PADRAO); 
+  analogWrite(ENB_PIN, VELOCIDADE_PADRAO); 
+  driveState = BACKWARD;
+}
+
+void moverDireita() {
+  // Define a direção (Rodas opostas para rotação)
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW); // Motor A: Frente
+  digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH); // Motor B: Trás
+  
+  // Define a velocidade (PWM)
+  analogWrite(ENA_PIN, VELOCIDADE_PADRAO); 
+  analogWrite(ENB_PIN, VELOCIDADE_PADRAO); 
+  driveState = RIGHT;
+}
+
+void moverEsquerda() {
+  // Define a direção (Rodas opostas para rotação)
+  digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH); // Motor A: Trás
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW); // Motor B: Frente
+  
+  // Define a velocidade (PWM)
+  analogWrite(ENA_PIN, VELOCIDADE_PADRAO); 
+  analogWrite(ENB_PIN, VELOCIDADE_PADRAO); 
+  driveState = LEFT;
+}
+
+// ======= Funções de Sensores, GPS, Câmera e Waypoints (Inalteradas) =======
+
+// Ultrasonic
+float lerDistanciaRaw() {
+  digitalWrite(TRIG_PIN, LOW); delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH); delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long duracao = pulseIn(ECHO_PIN, HIGH, 30000UL); 
+  if (duracao == 0) return -1.0;
+  float distanciaCM = duracao * 0.0343f / 2.0f;
+  return (distanciaCM > 0.0f && distanciaCM <= 400.0f) ? distanciaCM : -1.0;
+}
+
+void atualizarSensorUltrassonico() {
+  static unsigned long ultimaLeitura = 0;
+  static float lastValues[5] = { -1, -1, -1, -1, -1 };
+  static int idx = 0;
+  if (millis() - ultimaLeitura < US_READ_INTERVAL) return;
+  ultimaLeitura = millis();
+  float v = lerDistanciaRaw();
+  lastValues[idx++] = v;
+  if (idx >= 5) idx = 0;
+  float sum = 0; int count = 0;
+  for (int i = 0; i < 5; ++i) {
+    if (lastValues[i] > 0) { sum += lastValues[i]; count++; }
+  }
+  distancia = (count>0) ? (sum / count) : -1.0;
+  obstaculoDetectado = (distancia > 0 && distancia <= DISTANCIA_SEGURANCA);
+}
+
+String getStatusObstaculo() {
+  return (distancia <= 0) ? "Sensor erro" : (obstaculoDetectado ? "OBSTACULO" : "LIVRE");
+}
+
+// Camera (simulada)
+void inicializarCamera() {
+  pinMode(CAM_D0, INPUT); pinMode(CAM_VSYNC, INPUT); pinMode(CAM_PCLK, INPUT);
+  cameraAtiva = true;
+  for (int y = 0; y < CAM_H; ++y) {
+    for (int x = 0; x < CAM_W; ++x) {
+      frameBuffer[y * CAM_W + x] = ((x/4 + y/4) % 2) ? 255 : 0;
+    }
+  }
+}
+
+void gerarFrameSimulado() {
+  static int phase = 0;
+  phase++;
+  for (int y = 0; y < CAM_H; ++y) {
+    for (int x = 0; x < CAM_W; ++x) {
+      int idx = y * CAM_W + x;
+      uint8_t base = (((x/4 + y/4 + (phase/2)) % 2) ? 255 : 0);
+      uint8_t noise = random(0, 40);
+      frameBuffer[idx] = (base > 128) ? min(255, base + noise) : max(0, base - noise);
+    }
+  }
+  ultimaFoto = "sim_foto_" + String(++contadorFotos) + ".pgm";
+}
+
+String gerarASCIIArtFromBuffer() {
+  String ascii = "";
+  const int outW = 40; const int outH = 20;
+  int sx = CAM_W / outW; int sy = CAM_H / outH;
+  if (sx < 1) sx = 1; if (sy < 1) sy = 1;
+  for (int y = 0; y < outH; ++y) {
+    for (int x = 0; x < outW; ++x) {
+      int idx = (y * sy) * CAM_W + (x * sx);
+      ascii += (frameBuffer[idx] > 128) ? "██" : "  ";
+    }
+    ascii += "\n";
+  }
+  return ascii;
+}
+
+String getInfoCamera() {
+  return "Simulada | Fotos: " + String(contadorFotos);
+}
+
+// GPS parsing (GPGGA)
+double nmeaToDecimal(const String &nmea, const String &hemisphere) {
+  if (nmea.length() < 3) return 0.0;
+  double v = nmea.toFloat();
+  int deg = int(v / 100);
+  double minutes = v - deg * 100;
+  double dec = deg + minutes / 60.0;
+  if (hemisphere == "S" || hemisphere == "W") dec = -dec;
+  return dec;
+}
+
+void atualizarGPS() {
+  static String nmeaBuffer = "";
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n') {
+      if (nmeaBuffer.startsWith("$GPGGA") || nmeaBuffer.startsWith("$GNGGA")) {
+        const int MAX_FIELDS = 15;
+        String fields[MAX_FIELDS]; int fi = 0; int start = 0;
+        for (int i = 0; i < nmeaBuffer.length() && fi < MAX_FIELDS; ++i) {
+          if (nmeaBuffer[i] == ',' || nmeaBuffer[i] == '\r') {
+            fields[fi++] = nmeaBuffer.substring(start, i); start = i + 1;
+          }
+        }
+        if (start < nmeaBuffer.length() && fi < MAX_FIELDS) fields[fi++] = nmeaBuffer.substring(start);
+        if (fi >= 7) {
+          bool hasFix = (fields[6] == "1" || fields[6] == "2");
+          gpsFixed = hasFix;
+          if (hasFix && fields[2].length() > 0 && fields[4].length() > 0) {
+            currentLat = nmeaToDecimal(fields[2], fields[3]);
+            currentLng = nmeaToDecimal(fields[4], fields[5]);
+          }
+        }
+      }
+      nmeaBuffer = "";
+    } else if (c != '\r') {
+      nmeaBuffer += c;
+      if (nmeaBuffer.length() > 300) nmeaBuffer = nmeaBuffer.substring(nmeaBuffer.length() - 300);
+    }
+  }
+}
+
+// Distância (Haversine)
+double calcularDistancia(double lat1, double lon1, double lat2, double lon2) {
+  double dLat = radians(lat2 - lat1);
+  double dLon = radians(lon2 - lon1);
+  double a = sin(dLat/2) * sin(dLat/2) + cos(radians(lat1)) * cos(radians(lat2)) * sin(dLon/2) * sin(dLon/2);
+  double c = 2 * atan2(sqrt(a), sqrt(1-a));
+  return 6371000.0 * c; // metros
+}
+
+// Waypoints / Navegação
+bool addWaypoint(const String &id, double lat, double lng) {
+  if (totalWaypoints >= MAX_WAYPOINTS) return false;
+  waypoints[totalWaypoints].id = id;
+  waypoints[totalWaypoints].targetLat = lat;
+  waypoints[totalWaypoints].targetLng = lng;
+  waypoints[totalWaypoints].completed = false;
+  totalWaypoints++;
+  if (currentWaypointIndex == -1) currentWaypointIndex = 0;
+  return true;
+}
+
+void proximoWaypoint() {
+  if (currentWaypointIndex < 0) return;
+  currentWaypointIndex++;
+  if (currentWaypointIndex >= totalWaypoints) {
+    currentWaypointIndex = -1; 
+  }
+}
+
+void stepAvoidance() {
+  if (!obstaculoDetectado) return;
+  if (avoidPhase == 0) {
+    moverTras(); avoidStart = millis(); avoidPhase = 1;
+  } else if (avoidPhase == 1) {
+    if (millis() - avoidStart >= 500) {
+      moverDireita(); avoidStart = millis(); avoidPhase = 2;
+    }
+  } else if (avoidPhase == 2) {
+    if (millis() - avoidStart >= 700) {
+      pararMotores(); avoidPhase = 0;
+    }
+  }
+}
+
+void navegarParaWaypoint() {
+  if (currentWaypointIndex < 0 || currentWaypointIndex >= totalWaypoints) return;
+  Waypoint &wp = waypoints[currentWaypointIndex];
+  if (wp.completed) { proximoWaypoint(); return; }
+  if (!gpsFixed) { pararMotores(); return; }
+  double d = calcularDistancia(currentLat, currentLng, wp.targetLat, wp.targetLng);
+  if (d < 3.0) {
+    wp.completed = true;
+    pararMotores();
+    proximoWaypoint();
+    return;
+  }
+  if (obstaculoDetectado) {
+    stepAvoidance();
+    return;
+  }
+  moverFrente();
+}
+
+// ======= HTTP Handlers (Funções de Servidor Web) =======
+
+void handleRoot() {
+  String html = R"rawliteral(
+  <!DOCTYPE html><html>
+  <head><meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+  body{font-family:Arial; background:#071128; color:#e6f7ff; padding:18px;}
+  .container{max-width:760px;margin:0 auto;}
+  .card{background:#0d3552;padding:14px;margin:10px 0;border-radius:10px;}
+  button{background:#00aaff;color:white;border:none;padding:12px;margin:6px;border-radius:8px;font-size:15px;cursor:pointer;}
+  .ascii{font-family:monospace;background:#000;padding:10px;border-radius:6px; color:#0f0;}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+  </style></head>
+  <body><div class="container">
+  <h1>🤖 Robo Resgate (ESP8266 - Simulado)</h1>
+  <div class="card grid">
+    <div><b>GPS:</b> <span id="gpsStatus">-</span><br><b>Lat:</b> <span id="lat">-</span><br><b>Lng:</b> <span id="lng">-</span></div>
+    <div><b>Waypoint:</b> <span id="currentWP">-</span><br><b>Camera:</b> <span id="cameraInfo">-</span><br><b>Distância:</b> <span id="distancia">-</span></div>
+  </div>
+
+  <div class="card">
+    <h3>📹 Camera (ASCII)</h3>
+    <pre class="ascii" id="visual">[carregando frame...]</pre>
+    <div style="display:flex;gap:8px;">
+      <button onclick="captureOne()">📸 Capturar</button>
+      <button onclick="toggleAuto()">🔁 Auto On</button>
+    </div>
+  </div>
+
+  <div class="card" style="text-align:center">
+    <div>
+      <button onmousedown="sendCmd('F')" onmouseup="sendCmd('S')" ontouchstart="sendCmd('F')" ontouchend="sendCmd('S')">▲ Frente</button><br>
+      <button onmousedown="sendCmd('E')" onmouseup="sendCmd('S')" ontouchstart="sendCmd('E')" ontouchend="sendCmd('S')">◀ Esquerda</button>
+      <button onclick="sendCmd('S')">⏹ Parar</button>
+      <button onmousedown="sendCmd('D')" onmouseup="sendCmd('S')" ontouchstart="sendCmd('D')" ontouchend="sendCmd('S')">▶ Direita</button><br>
+      <button onmousedown="sendCmd('T')" onmouseup="sendCmd('S')" ontouchstart="sendCmd('T')" ontouchend="sendCmd('S')">▼ Tras</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <button onclick="addWP()">➕ Add Waypoint (simulado)</button>
+    <button onclick="startNav()">🚀 Iniciar Navegação</button>
+  </div>
+
+  <script>
+  let auto = false;
+  let autoTimer = null;
+
+  function fetchJSON(path){ return fetch(path).then(r=>r.json()); }
+
+  function sendCmd(c){
+    fetch('/cmd', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({m:c})
+    });
+  }
+
+  function captureOne(){
+    fetch('/capture').then(r=>r.text()).then(f=>{
+      document.getElementById('cameraInfo').textContent = f;
+      refreshFrame();
+    });
+  }
+  function toggleAuto(){
+    auto = !auto;
+    const btn = event.target;
+    btn.textContent = auto ? '🔁 Auto Off' : '🔁 Auto On';
+    if (auto) {
+      autoTimer = setInterval(refreshFrame, 600);
+    } else {
+      clearInterval(autoTimer);
+    }
+  }
+
+  function refreshFrame(){
+    fetch('/frame').then(r=>r.text()).then(a=>{
+      document.getElementById('visual').textContent = a;
+    });
+  }
+
+  function addWP(){
+    const body = { id: 'WP' + Date.now(), lat: -23.5505 + (Math.random()-0.5)/100, lng: -46.6333 + (Math.random()-0.5)/100 };
+    fetch('/waypoint', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)})
+      .then(r=>r.json()).then(j=>alert(JSON.stringify(j)));
+  }
+  function startNav(){ fetch('/start').then(r=>r.text()).then(alert); }
+
+  function update(){
+    fetch('/sensor').then(r=>r.json()).then(d=>{
+      document.getElementById('distancia').textContent = d.distancia>0? d.distancia.toFixed(1)+' cm' : '--';
+    });
+    fetch('/gps_full').then(r=>r.json()).then(g=>{
+      document.getElementById('gpsStatus').textContent = g.fixed ? 'Conectado' : 'Buscando';
+      document.getElementById('lat').textContent = g.lat.toFixed(6);
+      document.getElementById('lng').textContent = g.lng.toFixed(6);
+    });
+    fetch('/waypoints').then(r=>r.json()).then(w=>{
+      document.getElementById('currentWP').textContent = w.current>=0 ? (w.current+1)+'/'+w.total : 'Nenhum';
+    });
+  }
+  setInterval(update, 800);
+  update();
+  refreshFrame();
+  </script>
+
+  </div></body></html>
+  )rawliteral";
+  server.send(200, "text/html", html);
+}
+
+void handleCommand() {
+  String c = "";
+  if (server.method() == HTTP_GET && server.hasArg("m")) c = server.arg("m");
+  else if (server.method() == HTTP_POST) {
+    DynamicJsonDocument doc(128);
+    DeserializationError err = deserializeJson(doc, server.arg("plain"));
+    if (!err && doc.containsKey("m")) c = String((const char*)doc["m"]);
+    else if (server.hasArg("m")) c = server.arg("m");
+  }
+
+  if (c == "F") moverFrente();
+  else if (c == "T") moverTras();
+  else if (c == "E") moverEsquerda();
+  else if (c == "D") moverDireita();
+  else if (c == "S") pararMotores();
+
+  server.send(200, "application/json", "{\"status\":\"ok\"}");
+}
+
+void handleCapture() {
+  gerarFrameSimulado();
+  server.send(200, "text/plain", ultimaFoto);
+}
+
+void handleFrame() {
+  server.send(200, "text/plain", gerarASCIIArtFromBuffer());
+}
+
+void handleGPS() {
+  server.send(200, "text/plain", gpsFixed ? "Conectado" : "Buscando");
+}
+
+void handleGPSFull() {
+  DynamicJsonDocument doc(128);
+  doc["fixed"] = gpsFixed;
+  doc["lat"] = currentLat;
+  doc["lng"] = currentLng;
+  String out; serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+void handleCameraInfo() {
+  server.send(200, "text/plain", getInfoCamera());
+}
+
+void handleSensor() {
+  DynamicJsonDocument doc(128);
+  doc["distancia"] = distancia;
+  doc["status"] = getStatusObstaculo();
+  String response; serializeJson(doc, response);
+  server.send(200, "application/json", response);
+}
+
+void handleWaypoint() {
+  if (server.method() == HTTP_POST) {
+    String body = server.arg("plain");
+    DynamicJsonDocument req(256);
+    DeserializationError err = deserializeJson(req, body);
+    if (err) {
+      DynamicJsonDocument res(128); res["status"] = "error"; res["reason"] = "invalid_json"; String out; serializeJson(res, out);
+      server.send(400, "application/json", out); return;
+    }
+    
+    // Expressão ternária completada
+    String id = req.containsKey("id") ? String((const char*)req["id"]) : "WP" + String(millis());
+    
+    double lat = req.containsKey("lat") ? double(req["lat"].as<double>()) : -23.5505;
+    double lng = req.containsKey("lng") ? double(req["lng"].as<double>()) : -46.6333;
+    bool ok = addWaypoint(id, lat, lng);
+    DynamicJsonDocument res(128);
+    res["status"] = ok ? "added" : "full";
+    if (!ok) res["reason"] = "max_waypoints";
+    String out; serializeJson(res, out);
+    server.send(200, "application/json", out);
+  } else {
+    DynamicJsonDocument doc(256);
+    doc["current"] = currentWaypointIndex; doc["total"] = totalWaypoints;
+    JsonArray arr = doc.createNestedArray("list");
+    for (int i = 0; i < totalWaypoints; ++i) {
+      JsonObject o = arr.createNestedObject();
+      o["id"] = waypoints[i].id; o["lat"] = waypoints[i].targetLat; o["lng"] = waypoints[i].targetLng; o["done"] = waypoints[i].completed;
+    }
+    String response; serializeJson(doc, response);
+    server.send(200, "application/json", response);
+  }
+}
+
+void handleStartNavigation() {
+  if (totalWaypoints > 0) {
+    currentWaypointIndex = 0;
+    server.send(200, "text/plain", "Navegacao iniciada!");
+  } else {
+    server.send(200, "text/plain", "Sem waypoints");
+  }
+}
+
+// ======= Setup / Loop =======
+void setup() {
+  Serial.begin(9600);
+  
+  // Configuração dos pinos de controle de direção
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  
+  // Configuração dos pinos de habilitação (PWM)
+  pinMode(ENA_PIN, OUTPUT);
+  pinMode(ENB_PIN, OUTPUT);
+  
+  pararMotores();
+
+  // Configuração do Ultrassônico
+  pinMode(TRIG_PIN, OUTPUT); pinMode(ECHO_PIN, INPUT);
+  digitalWrite(TRIG_PIN, LOW);
+
+  // Inicialização Simulação
+  inicializarCamera();
+  gerarFrameSimulado();
+
+  // Inicia Ponto de Acesso Wi-Fi
+  WiFi.softAP(ssid, password);
+
+  // Configura rotas HTTP
+  server.on("/", handleRoot);
+  server.on("/cmd", HTTP_ANY, handleCommand);
+  server.on("/capture", handleCapture);
+  server.on("/frame", handleFrame);
+  server.on("/gps", handleGPS);
+  server.on("/gps_full", handleGPSFull);
+  server.on("/camerainfo", handleCameraInfo);
+  server.on("/sensor", handleSensor);
+  server.on("/waypoint", HTTP_ANY, handleWaypoint);
+  server.on("/start", handleStartNavigation);
+
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+
+  // Atualiza Sensores e Câmera
+  atualizarGPS();
+  atualizarSensorUltrassonico();
+  if (cameraAtiva && (millis() - lastCameraUpdate >= CAMERA_UPDATE_INTERVAL)) {
+    lastCameraUpdate = millis();
+    gerarFrameSimulado();
+  }
+
+  // Lógica de Navegação
+  if (currentWaypointIndex >= 0 && gpsFixed) {
+    navegarParaWaypoint();
+  } else {
+    if (avoidPhase != 0) {
+      stepAvoidance();
+    }
+  }
+
+  // Reseta evasão se obstáculo sumir
+  if (!obstaculoDetectado) avoidPhase = 0;
+
+  delay(20);
+}
